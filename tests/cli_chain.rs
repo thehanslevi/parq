@@ -127,6 +127,33 @@ fn ndjson_chain() {
     assert!(n >= 4, "expected >=4 distinct rows, got {n}: {stdout}");
 }
 
+#[test]
+fn column_typo_suggests_nearest_column() {
+    let pq = pq_binary();
+    if skip_if_missing(&pq, "pq binary") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tiny.csv");
+    std::fs::write(&path, "country,revenue\nUS,10\nDE,20\n").expect("write csv");
+
+    let out = Command::new(&pq)
+        .args(["-i", "csv", path.to_str().unwrap(), ".contry"])
+        .output()
+        .expect("run pq");
+
+    assert!(
+        !out.status.success(),
+        "column typo should exit non-zero, stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("help: did you mean .country?"),
+        "stderr did not include suggestion: {stderr}"
+    );
+}
+
 // ── v0.12: lite-mode + streaming ─────────────────────────────────────────────
 
 /// `pq count --lite FILE.parquet` should hit the parquet_file_metadata

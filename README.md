@@ -636,6 +636,9 @@ streams large files   ✓        ✓            ✓      partial   ✓
       dropped columns, type changes, and nullability changes (the
       last is breaking for downstream consumers — flagged separately).
       Works on parquet, ndjson, and csv inputs.
+- [x] **Column typo suggestions**. When DuckDB reports a missing column,
+      pq now checks the file schema and appends a focused hint such as
+      `help: did you mean .country?` when a close match exists.
 - [x] **CI: `tui smoke (vhs)` no longer flaky**. Ubuntu 24.04 runners
       stopped shipping `ttyd` in their default repos; we now apt-install
       it explicitly with a curl-from-upstream fallback.
@@ -769,7 +772,6 @@ streams large files   ✓        ✓            ✓      partial   ✓
 - [ ] Multi-file tabs in TUI with visual join builder
 - [ ] Query history with branching (every keystroke a frame, rewindable)
 - [ ] Conditional DSL (`if .x > 0 then 1 else 0 end`), regex sugar, date math
-- [ ] "Did you mean .country?" typo suggestions on column-not-found errors
 - [ ] DuckDB GCS `credential_chain` ADC support once duckdb#22413 lands
 
 ## Limitations (v0)

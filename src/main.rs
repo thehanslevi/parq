@@ -322,7 +322,137 @@ fn run_query(cli: &Cli, conn: &Connection, fmt: OutputFormat) -> Result<()> {
     // clears the line as soon as run_and_print returns. No-op when
     // stderr isn't a TTY, --no-progress is set, or PQ_NO_PROGRESS=1.
     let _spinner = progress::Spinner::maybe_start(cli.no_progress);
-    output::run_and_print(conn, &plan.sql, effective_fmt)
+    output::run_and_print(conn, &plan.sql, effective_fmt).map_err(|err| {
+        let columns = fetch_column_names(conn, &spool.resolved, input_fmt).unwrap_or_default();
+        with_column_suggestion(err, &columns)
+    })
+}
+
+fn with_column_suggestion(err: anyhow::Error, columns: &[String]) -> anyhow::Error {
+    let msg = format!("{err:#}");
+    if let Some(candidate) = column_not_found_suggestion(&msg, columns) {
+        anyhow!("{msg}\nhelp: did you mean .{candidate}?")
+    } else {
+        err
+    }
+}
+
+fn column_not_found_suggestion(msg: &str, columns: &[String]) -> Option<String> {
+    let missing = between(msg, "Referenced column \"", "\" not found")?;
+    let mut candidates = Vec::new();
+    candidates.extend(columns.iter().cloned());
+    candidates.extend(candidate_bindings(msg));
+
+    candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let column = display_column_candidate(&candidate)?;
+            let distance = levenshtein_ascii(missing, &column);
+            Some((column, distance))
+        })
+        .min_by_key(|(_, distance)| *distance)
+        .and_then(|(column, distance)| {
+            if distance <= suggestion_distance_limit(missing.len()) {
+                Some(column)
+            } else {
+                None
+            }
+        })
+}
+
+fn fetch_column_names(
+    conn: &Connection,
+    file: &str,
+    input_fmt: InputFormat,
+) -> Result<Vec<String>> {
+    let src = parser::source_clause_fmt(file, input_fmt);
+    let sql = format!("SELECT column_name FROM (DESCRIBE SELECT * FROM {src})");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(row.get(0)?);
+    }
+    Ok(out)
+}
+
+fn between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let from = haystack.find(start)? + start.len();
+    let rest = &haystack[from..];
+    let to = rest.find(end)?;
+    Some(&rest[..to])
+}
+
+fn candidate_bindings(msg: &str) -> Vec<String> {
+    let Some(idx) = msg.find("Candidate bindings:") else {
+        return Vec::new();
+    };
+    let line = msg[idx + "Candidate bindings:".len()..]
+        .lines()
+        .next()
+        .unwrap_or("");
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for ch in line.chars() {
+        match ch {
+            '"' if in_quotes => {
+                in_quotes = false;
+                out.push(std::mem::take(&mut current));
+            }
+            '"' => in_quotes = true,
+            _ if in_quotes => current.push(ch),
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn display_column_candidate(candidate: &str) -> Option<String> {
+    let column = candidate
+        .rsplit('.')
+        .next()
+        .unwrap_or(candidate)
+        .trim()
+        .trim_matches('"');
+
+    if column.is_empty()
+        || !column
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        None
+    } else {
+        Some(column.to_string())
+    }
+}
+
+fn suggestion_distance_limit(len: usize) -> usize {
+    match len {
+        0..=4 => 1,
+        5..=8 => 2,
+        _ => 3,
+    }
+}
+
+fn levenshtein_ascii(a: &str, b: &str) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+
+    for (i, ca) in a.bytes().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.bytes().enumerate() {
+            let substitution = prev[j] + usize::from(ca != cb);
+            let insertion = cur[j] + 1;
+            let deletion = prev[j + 1] + 1;
+            cur[j + 1] = substitution.min(insertion).min(deletion);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    prev[b.len()]
 }
 
 /// Register user-supplied SQL macros on the connection before any queries run.
@@ -960,6 +1090,69 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use std::io::Write;
+
+    #[test]
+    fn column_not_found_suggestion_uses_duckdb_candidate_binding() {
+        let msg = r#"Binder Error: Referenced column "contry" not found in FROM clause!
+Candidate bindings: "country", "count""#;
+
+        assert_eq!(
+            column_not_found_suggestion(msg, &[]).as_deref(),
+            Some("country")
+        );
+    }
+
+    #[test]
+    fn column_not_found_suggestion_uses_schema_columns() {
+        let msg = r#"Binder Error: Referenced column "contry" not found in FROM clause!"#;
+        let columns = vec!["country".to_string(), "revenue".to_string()];
+
+        assert_eq!(
+            column_not_found_suggestion(msg, &columns).as_deref(),
+            Some("country")
+        );
+    }
+
+    #[test]
+    fn column_not_found_suggestion_accepts_exact_candidate() {
+        let msg = r#"Binder Error: Referenced column "country" not found in FROM clause!"#;
+        let columns = vec!["country".to_string()];
+
+        assert_eq!(
+            column_not_found_suggestion(msg, &columns).as_deref(),
+            Some("country")
+        );
+    }
+
+    #[test]
+    fn column_not_found_suggestion_accepts_transposition() {
+        let msg = r#"Binder Error: Referenced column "conutry" not found in FROM clause!"#;
+        let columns = vec!["country".to_string(), "county".to_string()];
+
+        assert_eq!(
+            column_not_found_suggestion(msg, &columns).as_deref(),
+            Some("country")
+        );
+    }
+
+    #[test]
+    fn column_not_found_suggestion_ignores_distant_candidates() {
+        let msg = r#"Binder Error: Referenced column "zzzz" not found in FROM clause!
+Candidate bindings: "country", "revenue""#;
+
+        assert_eq!(column_not_found_suggestion(msg, &[]), None);
+    }
+
+    #[test]
+    fn with_column_suggestion_appends_help_text() {
+        let err = anyhow!(
+            "Binder Error: Referenced column \"contry\" not found in FROM clause!\nCandidate bindings: \"country\""
+        );
+
+        let msg = format!("{:#}", with_column_suggestion(err, &[]));
+
+        assert!(msg.contains("help: did you mean .country?"));
+    }
 
     #[test]
     fn fmt_bytes_picks_right_unit() {
